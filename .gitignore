@@ -3,3 +3,150 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# Prerequisites
+*.d
+
+# backup files
+*.zip
+# Object files
+*.o
+*.ko
+*.obj
+*.elf
+
+# Linker output
+*.ilk
+*.map
+*.exp
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Libraries
+*.lib
+*.a
+*.la
+*.lo
+
+# Shared objects (inc. Windows DLLs)
+*.dll
+*.so
+*.so.*
+*.dylib
+
+# Executables
+*.exe
+*.out
+*.app
+*.i*86
+*.x86_64
+*.hex
+
+# Debug files
+*.dSYM/
+*.su
+*.idb
+*.pdb
+analyze_*.py
+capture_*.py 
+
+# Kernel Module Compile Results
+*.mod*
+*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Mkfile.old
+dkms.conf
+
+# Backup files
+.history
+
+#python helpers
+myenv/
+pysim/
+#platformio
+.platformio/
+
+# For PCBs designed using KiCad: https://www.kicad.org/
+# Format documentation: https://kicad.org/help/file-formats/
+
+# Temporary files
+*.000
+*.bak
+*.bck
+*.kicad_pcb-bak
+*.kicad_sch-bak
+*-backups
+*.kicad_prl
+*.sch-bak
+*~
+_autosave-*
+*.tmp
+*-save.pro
+*-save.kicad_pcb
+fp-info-cache
+~*.lck
+\#auto_saved_files#
+
+# Netlist files (exported from Eeschema)
+*.net
+
+# Autorouter files (exported from Pcbnew)
+*.dsn
+*.ses
+
+# Exported BOM files
+*.xml
+*.csv# 
+ESP*IDF RoboCYD partition table is sou*ce configuration, not generated da*a
+!Firmware/RoboCYD/partitions_ota*csv
+
+.gemini/
+gha-creds-*.json
+.claude/
+
+# Windows Explorer folder settings
+desktop.ini
+# video files
+*.mp4
+
+# Serial capture / build logs from the compass test sketches
+*.log
+
+# PlatformIO build output and downloaded dependencies.
+# Regenerated from platformio.ini - never belongs in the repo. Eleven libdeps
+# gitlinks had been committed by accident, which is why this rule arrived late.
+.pio/
+
+# KiCad scratch output under PCBA_Robobouoy-V4.0.
+# tmp*.rpt are the empty ERC/DRC reports KiCad drops next to the project on
+# every run; project.db is the regenerated jlcpcb plugin cache. Eight of these
+# rode along with the "PCBA added" commit, which is why this rule arrived late.
+tmp*.rpt
+**/jlcpcb/project.db
+# ESP-IDF build output
+Firmware/RoboCYD/build/
+
+# Local VS Code / ESP-IDF extension settings
+Firmware/RoboCYD/.vscode/
+# ESP-IDF managed components are restored from idf_component.yml + dependencies.lock
+Firmware/RoboCYD/managed_components/
+
+# ESP-IDF backup created when regenerating sdkconfig
+Firmware/RoboCYD/sdkconfig.old
+# Local credentials used during ESP-IDF migration
+Firmware/RoboCYD/main/migration_wifi_secrets.h
+
+# ESP-IDF RoboLink generated/local files
+Firmware/RoboLink/build/
+Firmware/RoboLink/.history/
+Firmware/RoboLink/sdkconfig.old
+
+# Shared local Robo credentials and secrets
+Firmware/RoboDependency/robo_secrets.h
+
+PCBA_Robobouoy-V4.0/jlcpcb/production_files/
+Firmware/RoboLink/managed_components/
