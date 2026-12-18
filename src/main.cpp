@@ -1,4 +1,3 @@
-
 #include <Arduino.h>
 #include <RadioLib.h>
 #include <ArduinoJson.h>
@@ -24,7 +23,12 @@
 #define MESSAGE_CACHE_SIZE 32
 #define MESSAGE_CACHE_TIMEOUT 15000UL
 #define CACHE_CLEANUP_INTERVAL 5000UL
-#define REPEATER_WAIT_MS 2000UL
+
+// Improved randomized repeater delay
+#define REPEATER_WAIT_MIN_MS 150UL
+#define REPEATER_WAIT_MAX_MS 350UL
+#define REPEATER_RETRY_INTERVAL_MS 3000UL
+
 #define MAX_HOPS 5
 #define LORA_RX_TIMEOUT_MS 1000
 
@@ -43,14 +47,23 @@ static const uint32_t rfswitch_pins[] = {
 };
 
 static const Module::RfSwitchMode_t rfswitch_table[] = {
-    {STM32WLx::MODE_IDLE,  {LOW, LOW}},
-    {STM32WLx::MODE_RX,    {HIGH, LOW}},
+    {STM32WLx::MODE_IDLE, {LOW, LOW}},
+    {STM32WLx::MODE_RX, {HIGH, LOW}},
     {STM32WLx::MODE_TX_LP, {LOW, HIGH}},
     {STM32WLx::MODE_TX_HP, {LOW, HIGH}},
     END_OF_MODE_TABLE,
 };
 
 String serialBuffer;
+
+// ==================================================
+// HEARTBEAT
+// ==================================================
+
+#define HEARTBEAT_INTERVAL_MS 43200000UL // 12 hours
+
+uint32_t lastHeartbeat = 0;
+bool heartbeatStarted = false;
 
 // ==================================================
 // RELAY HARDWARE TIMER
@@ -73,8 +86,10 @@ void relayTimerISR()
 
 bool relayPulse(float durationSeconds)
 {
-    if (durationSeconds < 0.1f ||
+    if (!isfinite(durationSeconds) ||
+        durationSeconds < 0.1f ||
         durationSeconds > MAX_PULSE_SECONDS) {
+
         Serial.println("[RELAY] Invalid duration");
         return false;
     }
@@ -109,7 +124,6 @@ bool relayPulse(float durationSeconds)
     return true;
 }
 
-
 // ==================================================
 // MESSAGE CACHE
 // ==================================================
@@ -127,6 +141,7 @@ struct CacheEntry {
     bool ackSeen = false;
     bool pendingForward = false;
     bool forwarded = false;
+    uint32_t lastForwardAt = 0;
 
     uint32_t forwardDue = 0;
 
@@ -148,6 +163,7 @@ CacheEntry* findCache(
             messageCache[i].id == id &&
             messageCache[i].origin == origin &&
             messageCache[i].type == type) {
+
             return &messageCache[i];
         }
     }
@@ -169,7 +185,6 @@ CacheEntry* getCache(
 
     int selected = -1;
 
-    // First find an unused entry.
     for (int i = 0; i < MESSAGE_CACHE_SIZE; i++) {
         if (!messageCache[i].used) {
             selected = i;
@@ -177,20 +192,19 @@ CacheEntry* getCache(
         }
     }
 
-    // Otherwise find an expired entry.
     uint32_t now = millis();
 
     if (selected == -1) {
         for (int i = 0; i < MESSAGE_CACHE_SIZE; i++) {
             if ((uint32_t)(now - messageCache[i].lastSeen)
                 >= MESSAGE_CACHE_TIMEOUT) {
+
                 selected = i;
                 break;
             }
         }
     }
 
-    // If full, replace the oldest entry.
     if (selected == -1) {
         uint32_t oldestAge = 0;
 
@@ -240,9 +254,13 @@ void cleanupCache()
 // RADIO TRANSMISSION
 // ==================================================
 
-
 bool sendLoRa(String payload)
 {
+    if (payload.length() > MAX_LORA_PACKET) {
+        Serial.println("[LORA] TX packet too large");
+        return false;
+    }
+
     Serial.println("[LORA] Transmitting...");
 
     int state = radio.transmit(payload);
@@ -259,7 +277,6 @@ bool sendLoRa(String payload)
 
     return (state == RADIOLIB_ERR_NONE);
 }
-
 
 // ==================================================
 // ACK GENERATION
@@ -285,10 +302,8 @@ String createAck(
         path.add(item.as<const char*>());
     }
 
-    // Include this destination in the return route.
     path.add(NODE_NAME);
 
-    // The ACK travels backwards through the path.
     ack["ackPos"] = (int)path.size() - 2;
 
     String result;
@@ -313,9 +328,8 @@ bool pathContains(JsonArrayConst path, const char* name)
 }
 
 // ==================================================
-// FORWARD COMMAND
+// IMPROVED FORWARD SCHEDULING
 // ==================================================
-
 void scheduleForward(
     CacheEntry* entry,
     const String& payload
@@ -324,17 +338,49 @@ void scheduleForward(
         return;
     }
 
+    // Already acknowledged or scheduled
     if (entry->ackSeen || entry->pendingForward) {
         return;
     }
 
+    uint32_t now = millis();
+
+    // Allow forwarding again, but not too frequently
+    if (entry->forwarded) {
+
+        uint32_t elapsed = now - entry->lastForwardAt;
+
+        if (elapsed < REPEATER_RETRY_INTERVAL_MS) {
+
+            Serial.println(
+                "[MESH] Duplicate received too soon"
+            );
+
+            return;
+        }
+
+        Serial.println(
+            "[MESH] Bridge retry detected - forwarding again"
+        );
+    }
+
+    uint32_t delayMs = random(
+        REPEATER_WAIT_MIN_MS,
+        REPEATER_WAIT_MAX_MS + 1
+    );
+
     entry->pendingPayload = payload;
     entry->pendingForward = true;
-    entry->forwardDue = millis() + REPEATER_WAIT_MS;
+    entry->forwardDue = now + delayMs;
 
-    Serial.println("[MESH] Command waiting for ACK");
-    Serial.println("[MESH] Forwarding deadline: 2 seconds");
+    Serial.print("[MESH] Forward scheduled in ");
+    Serial.print(delayMs);
+    Serial.println(" ms");
 }
+
+// ==================================================
+// PROCESS PENDING FORWARDS
+// ==================================================
 
 void processPendingForwards()
 {
@@ -374,6 +420,11 @@ void processPendingForwards()
 
         JsonArray path = doc["path"].as<JsonArray>();
 
+        if (path.isNull()) {
+            Serial.println("[MESH] Missing path");
+            continue;
+        }
+
         if (pathContains(path, NODE_NAME)) {
             Serial.println("[MESH] Loop prevented");
             continue;
@@ -390,6 +441,9 @@ void processPendingForwards()
 
         if (sendLoRa(outgoing)) {
             entry->forwarded = true;
+            entry->lastForwardAt = millis();
+            entry->pendingPayload = "";
+            Serial.println("[MESH] Command forwarded");
         }
     }
 }
@@ -406,16 +460,17 @@ void processAck(JsonDocument& doc)
     Serial.print("[ACK] Received ID: ");
     Serial.println(id);
 
-    // Stop any pending forwarding of the matching command.
     CacheEntry* commandEntry =
         findCache(id, origin, "cmd");
 
     if (commandEntry != nullptr) {
         commandEntry->ackSeen = true;
         commandEntry->pendingForward = false;
+        commandEntry->pendingPayload = "";
+
+        Serial.println("[MESH] Pending forward cancelled by ACK");
     }
 
-    // Prevent duplicate ACK forwarding.
     CacheEntry* ackEntry =
         getCache(id, origin, "ack");
 
@@ -428,14 +483,16 @@ void processAck(JsonDocument& doc)
 
     JsonArray path = doc["path"].as<JsonArray>();
 
-    if (ackPos < 0 || ackPos >= (int)path.size()) {
+    if (path.isNull() ||
+        ackPos < 0 ||
+        ackPos >= (int)path.size()) {
+
         Serial.println("[ACK] Invalid return route");
         return;
     }
 
     String nextNode = path[ackPos].as<String>();
 
-    // Only the designated previous hop forwards this ACK.
     if (nextNode != NODE_NAME) {
         Serial.println("[ACK] Not the next node on return route");
         return;
@@ -472,7 +529,6 @@ void processCommand(JsonDocument& doc)
         return;
     }
 
-    // Add initial route information for old bridge messages.
     if (!doc["path"].is<JsonArray>()) {
         JsonArray newPath = doc["path"].to<JsonArray>();
         newPath.add(origin);
@@ -480,7 +536,6 @@ void processCommand(JsonDocument& doc)
 
     JsonArray path = doc["path"].as<JsonArray>();
 
-    // A packet that already passed this node must not circulate.
     if (pathContains(path, NODE_NAME)) {
         Serial.println("[MESH] Message loop ignored");
         return;
@@ -488,14 +543,19 @@ void processCommand(JsonDocument& doc)
 
     CacheEntry* entry = getCache(id, origin, "cmd");
 
-    // Destination is this node.
+    // --------------------------------------------------
+    // DESTINATION IS THIS NODE
+    // --------------------------------------------------
+
     if (destination == NODE_NAME) {
 
-        Serial.println("[COMMAND] Address matches floor5");
+        Serial.print("[COMMAND] Address matches ");
+        Serial.println(NODE_NAME);
 
-        // Duplicate command: do not execute twice.
         if (entry->executed) {
-            Serial.println("[COMMAND] Duplicate command - not executed");
+            Serial.println(
+                "[COMMAND] Duplicate command - not executed"
+            );
 
             if (entry->savedAck.length() > 0) {
                 Serial.println("[ACK] Resending previous ACK");
@@ -520,6 +580,7 @@ void processCommand(JsonDocument& doc)
         if (!doc["duration"].is<float>() &&
             !doc["duration"].is<double>() &&
             !doc["duration"].is<int>()) {
+
             Serial.println("[COMMAND] Invalid duration");
             return;
         }
@@ -529,14 +590,12 @@ void processCommand(JsonDocument& doc)
         Serial.print("[COMMAND] Requested duration: ");
         Serial.println(duration, 2);
 
-        // Start relay first.
         if (!relayPulse(duration)) {
             return;
         }
 
         entry->executed = true;
 
-        // ACK immediately after relay ON.
         String ack = createAck(id, origin, path);
 
         entry->savedAck = ack;
@@ -548,7 +607,10 @@ void processCommand(JsonDocument& doc)
         return;
     }
 
-    // Message is for another node.
+    // --------------------------------------------------
+    // DESTINATION IS ANOTHER NODE
+    // --------------------------------------------------
+
     Serial.print("[MESH] Message for ");
     Serial.println(destination);
 
@@ -564,54 +626,70 @@ void processCommand(JsonDocument& doc)
         return;
     }
 
-    // Preserve the message and wait for a direct ACK.
     String original;
     serializeJson(doc, original);
 
-    // If this is a duplicate, it is never executed here.
-    // If no ACK has arrived, a retry can be forwarded.
+    // Improved duplicate prevention.
     if (!entry->ackSeen && !entry->pendingForward) {
+
         scheduleForward(entry, original);
+
+    } else {
+
+        Serial.println(
+            "[MESH] Command already acknowledged or pending"
+        );
     }
+
 }
 
 // ==================================================
 // PROCESS INCOMING LORA MESSAGE
 // ==================================================
 
-void processPacket(const String& received)
+void processPacket(const String& packet)
 {
     JsonDocument doc;
 
-    DeserializationError error =
-        deserializeJson(doc, received);
+    DeserializationError error = deserializeJson(doc, packet);
 
     if (error) {
-        Serial.print("[JSON] Invalid packet: ");
-        Serial.println(error.c_str());
+        Serial.println("[RX] Invalid JSON");
         return;
     }
 
-    String type = doc["type"] | "";
+    const char* type = doc["type"];
 
-    if (type == "ack") {
+    if (type != nullptr && String(type) == "ack") {
         processAck(doc);
-    } else {
-        processCommand(doc);
+        return;
     }
+
+    if (type != nullptr && String(type) == "heartbeat") {
+        const char* node = doc["node"];
+
+        Serial.print("[HEARTBEAT] Received from: ");
+        Serial.println(node ? node : "unknown");
+
+        return;
+    }
+
+    if (doc["cmd"].is<const char*>()) {
+        processCommand(doc);
+        return;
+    }
+
+    Serial.println("[RX] Unknown message type");
 }
 
 // ==================================================
 // RECEIVE HANDLER
 // ==================================================
 
-
 void handleReceivedPacket()
 {
     String received;
 
-    // Length 0 = automatically detect the actual packet length.
-    // 500 ms = maximum receive window.
     int state = radio.receive(
         received,
         0,
@@ -619,7 +697,6 @@ void handleReceivedPacket()
     );
 
     if (state == RADIOLIB_ERR_RX_TIMEOUT) {
-        // Normal: no packet arrived during this receive window.
         return;
     }
 
@@ -655,7 +732,6 @@ void handleReceivedPacket()
     }
 }
 
-
 // ==================================================
 // SERIAL TRANSMISSION
 // ==================================================
@@ -673,6 +749,51 @@ void sendJSON(String json)
 }
 
 // ==================================================
+// HEARTBEAT TRANSMISSION
+// ==================================================
+
+void sendHeartbeat()
+{
+    JsonDocument doc;
+
+    doc["type"] = "heartbeat";
+    doc["node"] = NODE_NAME;
+    doc["status"] = "online";
+
+    String payload;
+    serializeJson(doc, payload);
+
+    Serial.println();
+    Serial.println("[HEARTBEAT] Sending online status");
+
+    if (sendLoRa(payload)) {
+
+        Serial.println("[HEARTBEAT] Transmission successful");
+
+        lastHeartbeat = millis();
+        heartbeatStarted = true;
+
+    }
+    else {
+        Serial.println("[HEARTBEAT] Transmission failed");
+    }
+}
+
+void processHeartbeat()
+{
+    if (!heartbeatStarted) {
+        sendHeartbeat();
+        return;
+    }
+
+    if ((uint32_t)(millis() - lastHeartbeat)
+        >= HEARTBEAT_INTERVAL_MS) {
+
+        sendHeartbeat();
+    }
+}
+
+// ==================================================
 // SETUP
 // ==================================================
 
@@ -683,9 +804,9 @@ void setup()
 
     Serial.println();
     Serial.println("==================================");
-    Serial.println("       LoRa-E5 Mini");
-    Serial.println("       LoRaBridge Mesh Node");
-    Serial.print("       Node: ");
+    Serial.println(" LoRa-E5 Mini");
+    Serial.println(" LoRaBridge Mesh Node");
+    Serial.print(" Node: ");
     Serial.println(NODE_NAME);
     Serial.println("==================================");
 
@@ -699,6 +820,9 @@ void setup()
     relayTimer = new HardwareTimer(TIM2);
     relayTimer->pause();
     relayTimer->setInterruptPriority(0, 0);
+
+    // Randomize repeater scheduling
+    randomSeed(micros());
 
     // RF switch
     radio.setRfSwitchTable(
@@ -737,10 +861,6 @@ void setup()
         }
     }
 
-    // Radio interrupt
-    // radio.setIrqAction(onRadioPacketReceived);
-    // startListening();
-
     Serial.println("[LORA] Radio initialized");
     Serial.println("[LORA] Frequency: 868.4 MHz");
     Serial.println("[LORA] Bandwidth: 125 kHz");
@@ -751,13 +871,17 @@ void setup()
     Serial.println();
     Serial.println("[MESH] Repeater enabled");
     Serial.println("[MESH] Cache entries: 32");
-    Serial.println("[MESH] Cache expiry: 60 seconds");
+    Serial.println("[MESH] Cache expiry: 15 seconds");
     Serial.println("[MESH] Cleanup interval: 5 seconds");
-    Serial.println("[MESH] Repeater wait: 2 seconds");
+    Serial.println("[MESH] Repeater wait: 150-350 ms");
     Serial.println("[MESH] Maximum hops: 5");
 
     Serial.println();
-    Serial.println("[SYSTEM] Node ready: floor5");
+    Serial.print("[SYSTEM] Node ready: ");
+    Serial.println(NODE_NAME);
+
+    // Initial heartbeat
+    sendHeartbeat();
 }
 
 // ==================================================
@@ -786,13 +910,13 @@ void loop()
         }
     }
 
-    // Receive with a bounded timeout
+    // Receive LoRa messages
     handleReceivedPacket();
 
-    // Repeater forwarding deadlines
+    // Process scheduled mesh forwarding
     processPendingForwards();
 
-    // Cache expiry
+    // Remove expired cache entries
     cleanupCache();
 
     // Relay timer diagnostic
@@ -803,4 +927,7 @@ void loop()
 
         Serial.println("[RELAY] Hardware timer expired");
     }
+
+    // Heartbeat every 12 hours
+    processHeartbeat();
 }

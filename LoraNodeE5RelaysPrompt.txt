@@ -1,0 +1,534 @@
+PROJECT: LoRaBridge Mesh Node
+HARDWARE: Seeed Studio LoRa-E5 Mini (STM32WLE5)
+FRAMEWORK: Arduino
+BUILD SYSTEM: PlatformIO
+
+Create a complete, working Arduino-based firmware project
+for a Seeed Studio LoRa-E5 Mini.
+
+The firmware must reproduce the following existing design
+and behavior as closely as possible.
+
+Generate complete, copy-paste-ready files, including:
+
+1. platformio.ini
+2. src/main.cpp
+
+Use:
+- RadioLib 8.0.0
+- ArduinoJson 7.4.3
+- STM32 Arduino HardwareTimer
+
+Do not use the LoRa-E5 AT command firmware.
+The STM32WLE5 runs the application directly.
+
+The firmware is programmed using ST-Link V2.
+
+==================================================
+1. NODE CONFIGURATION
+==================================================
+
+#define NODE_NAME "floor5"
+#define LORA_POWER 14
+
+#define RELAY_PIN D9
+#define RELAY_ON_LEVEL HIGH
+#define RELAY_OFF_LEVEL LOW
+
+#define MAX_PULSE_SECONDS 60.0f
+#define MAX_LORA_PACKET 240
+
+The node name must be configurable using NODE_NAME.
+
+==================================================
+2. LORA RADIO
+==================================================
+
+Use RadioLib with the integrated STM32WL radio.
+
+Initialize using:
+
+STM32WLx radio = new STM32WLx_Module();
+
+RF switch pins:
+
+PA4
+PA5
+
+RF switch table:
+
+MODE_IDLE:  LOW, LOW
+MODE_RX:    HIGH, LOW
+MODE_TX_LP: LOW, HIGH
+MODE_TX_HP: LOW, HIGH
+
+Unused RF switch pins must use RADIOLIB_NC.
+
+Radio configuration:
+
+Frequency:        868.400 MHz
+Bandwidth:        125 kHz
+Spreading factor: 7
+Coding rate:      5
+Sync word:        0x12
+TX power:         14 dBm
+Preamble length:  8
+
+TCXO voltage:
+
+RadioLibTCXOVoltage_t::Voltage1V7
+
+Set:
+
+radio.useRegulatorLDO = false;
+
+Initialize with:
+
+ConfigLoRa_t config = {};
+radio.begin(config);
+
+Use the RadioLib 8.0.0 API.
+
+==================================================
+3. RELAY CONTROL
+==================================================
+
+The node controls one relay connected to D9.
+
+The relay is active HIGH.
+
+The relay must initialize OFF.
+
+Supported command:
+
+{
+  "to": "floor5",
+  "id": 123,
+  "cmd": "pulse",
+  "relay": 1,
+  "duration": 0.5
+}
+
+Duration is expressed in seconds.
+
+Examples:
+
+0.1 = 100 milliseconds
+0.25 = 250 milliseconds
+0.5 = 500 milliseconds
+1.0 = 1 second
+
+Valid duration range:
+
+0.1 to 60.0 seconds.
+
+Use STM32 HardwareTimer TIM2.
+
+The relay pulse must be controlled by a hardware
+timer interrupt, not delay() or millis().
+
+Use:
+
+HardwareTimer *relayTimer = nullptr;
+
+The timer ISR must:
+
+1. Switch the relay OFF.
+2. Set relayActive to false.
+3. Set relayTimerExpired to true.
+4. Pause the hardware timer.
+
+The main loop must report timer expiration.
+
+Use MICROSEC_FORMAT when configuring the timer.
+
+Clear the timer update flag before starting a pulse.
+
+The relay must remain correctly timed even while
+LoRa transmissions or receptions are blocking.
+
+==================================================
+4. COMMAND PROCESSING
+==================================================
+
+Receive JSON messages over LoRa.
+
+Validate:
+
+- Command ID
+- Destination
+- Command name
+- Relay number
+- Duration
+
+Supported command:
+
+cmd = "pulse"
+
+Supported relay:
+
+relay = 1
+
+Execute commands only when:
+
+doc["to"] == NODE_NAME
+
+Commands intended for other nodes must never
+activate the local relay.
+
+==================================================
+5. DUPLICATE EXECUTION PREVENTION
+==================================================
+
+Maintain a message cache.
+
+Configuration:
+
+MESSAGE_CACHE_SIZE = 32
+MESSAGE_CACHE_TIMEOUT = 15000 ms
+CACHE_CLEANUP_INTERVAL = 5000 ms
+
+Identify commands using:
+
+- id
+- origin
+- type
+
+Use "bridge" as the default origin when omitted.
+
+Each cache entry must include:
+
+bool used
+uint32_t id
+String origin
+String type
+uint32_t lastSeen
+
+bool executed
+bool ackSeen
+bool pendingForward
+bool forwarded
+
+uint32_t lastForwardAt
+uint32_t forwardDue
+
+String pendingPayload
+String savedAck
+
+A duplicate command addressed to this node
+must not activate the relay again while the
+executed-command cache entry remains valid.
+
+If a duplicate arrives and an ACK was previously
+generated, resend the saved ACK.
+
+IMPORTANT:
+
+The current firmware uses a 15-second cache.
+This limits duplicate protection to the cache
+retention period.
+
+Do not silently change this behavior.
+
+==================================================
+6. MESH REPEATER
+==================================================
+
+Enable repeating:
+
+#define ENABLE_REPEATER true
+
+Maximum hops:
+
+#define MAX_HOPS 5
+
+When a command is received for another node:
+
+1. Do not activate the relay.
+2. Check the message ID and origin.
+3. Check the hop limit.
+4. Check whether NODE_NAME already exists in path.
+5. Schedule forwarding.
+6. Add NODE_NAME to path before forwarding.
+7. Increment hops.
+8. Transmit the updated JSON.
+
+If the incoming command has no path, initialize it
+with the origin, normally "bridge".
+
+Example incoming command:
+
+{
+  "to": "floor1",
+  "id": 123,
+  "cmd": "pulse",
+  "relay": 1,
+  "duration": 0.25
+}
+
+Forwarded command:
+
+{
+  "to": "floor1",
+  "id": 123,
+  "cmd": "pulse",
+  "relay": 1,
+  "duration": 0.25,
+  "path": ["bridge", "floor5"],
+  "hops": 1
+}
+
+==================================================
+7. RANDOMIZED FORWARDING
+==================================================
+
+Use:
+
+#define REPEATER_WAIT_MIN_MS 150UL
+#define REPEATER_WAIT_MAX_MS 350UL
+
+Schedule forwarding after a randomized delay
+between 150 and 350 milliseconds.
+
+Use:
+
+randomSeed(micros());
+
+The forwarding scheduler must use millis().
+
+Do not use delay() for forwarding.
+
+IMPORTANT:
+
+The current firmware uses blocking radio.receive()
+with a 1000 ms timeout.
+
+Therefore, the actual forwarding delay may be
+longer than the scheduled 150-350 ms.
+
+Preserve this behavior.
+
+==================================================
+8. MESH RETRANSMISSION
+==================================================
+
+Use:
+
+#define REPEATER_RETRY_INTERVAL_MS 3000UL
+
+The bridge retries commands after 5 seconds.
+
+The repeater must recognize a duplicate command
+with the same ID and origin.
+
+If the command was previously forwarded:
+
+- Allow another forwarding attempt.
+- Only if at least 3000 ms have passed since
+  the previous successful forwarding.
+- Do not forward if an ACK has already been seen.
+- Do not schedule multiple pending forwards.
+
+Implement:
+
+scheduleForward()
+
+processPendingForwards()
+
+Record the time of successful forwarding:
+
+entry->forwarded = true;
+entry->lastForwardAt = millis();
+
+The forwarding decision in processCommand()
+must use:
+
+if (!entry->ackSeen && !entry->pendingForward) {
+    scheduleForward(entry, original);
+} else {
+    Serial.println(
+        "[MESH] Command already acknowledged or pending"
+    );
+}
+
+Do not block retransmission simply because
+entry->forwarded is true.
+
+The 3000 ms interval must be enforced inside
+scheduleForward().
+
+==================================================
+9. ACK GENERATION
+==================================================
+
+When a valid command is addressed to this node:
+
+1. Start the relay pulse.
+2. Mark the command executed.
+3. Generate an ACK immediately.
+4. Save the ACK in the cache.
+5. Transmit the ACK.
+
+ACK example:
+
+{
+  "type": "ack",
+  "id": 123,
+  "from": "floor5",
+  "to": "bridge",
+  "origin": "bridge",
+  "status": "accepted",
+  "path": ["bridge", "floor5"],
+  "ackPos": 0
+}
+
+The ACK must preserve the complete mesh return path.
+
+==================================================
+10. ACK FORWARDING
+==================================================
+
+ACK packets travel backward through the recorded path.
+
+Use:
+
+path
+ackPos
+
+Only the node named at path[ackPos] may forward
+the ACK.
+
+Before forwarding:
+
+ackPos--;
+
+Prevent duplicate ACK forwarding using the
+message cache.
+
+When an ACK with matching command ID and origin
+is received, cancel pending command forwarding.
+
+Preserve the current ACK behavior.
+
+==================================================
+11. HEARTBEAT
+==================================================
+
+Send a heartbeat immediately after successful
+radio initialization.
+
+Repeat every 12 hours.
+
+Use:
+
+#define HEARTBEAT_INTERVAL_MS 43200000UL
+
+Heartbeat JSON:
+
+{
+  "type": "heartbeat",
+  "node": "floor5",
+  "status": "online"
+}
+
+Heartbeat messages received from other nodes
+must be recognized and logged.
+
+Do not repeat heartbeat messages.
+
+==================================================
+12. SERIAL INTERFACE
+==================================================
+
+Serial speed:
+
+115200 baud.
+
+Allow JSON commands to be entered through the
+serial monitor.
+
+Terminate input using newline.
+
+Validate JSON before transmitting.
+
+Maximum serial JSON packet length:
+
+240 characters.
+
+Print diagnostics for:
+
+- Radio initialization
+- Received JSON
+- RSSI
+- SNR
+- Relay activation
+- Relay timer expiration
+- ACK transmission
+- Mesh forwarding
+- Duplicate detection
+- Bridge retries
+- Heartbeat transmission
+
+==================================================
+13. MAIN LOOP
+==================================================
+
+The main loop must:
+
+1. Process serial input.
+2. Receive LoRa packets.
+3. Process scheduled forwarding.
+4. Clean expired cache entries.
+5. Report relay timer expiration.
+6. Process heartbeat timing.
+
+Use:
+
+radio.receive(
+    received,
+    0,
+    LORA_RX_TIMEOUT_MS
+);
+
+Where:
+
+LORA_RX_TIMEOUT_MS = 1000
+
+==================================================
+14. IMPORTANT REQUIREMENTS
+==================================================
+
+Generate complete source code.
+
+Do not provide pseudocode.
+
+Do not omit functions.
+
+Do not replace the hardware timer with delay().
+
+Do not introduce LoRaWAN.
+
+Do not use AT commands.
+
+Do not change the radio configuration.
+
+Do not change the JSON protocol.
+
+Do not change the existing mesh forwarding
+and retry behavior.
+
+Do not add MQTT or WiFi to the node.
+
+Keep the firmware compatible with the existing
+ESP8266 LoRaBridge.
+
+The current implementation has been tested with
+a direct Floor5 relay command and three repeated
+mesh transmissions for a nonexistent Floor1 node.
+
+Multi-hop ACK routing has not yet been tested.
+
+Clearly distinguish replicated behavior from
+any optional future improvements.
+
+Generate the complete platformio.ini and main.cpp.
